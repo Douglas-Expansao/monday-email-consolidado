@@ -10,8 +10,17 @@ const RESEND_API_KEY = process.env.RESEND_API_KEY;
 const MONDAY_API_TOKEN = process.env.MONDAY_API_TOKEN;
 const BOARD_ID = process.env.BOARD_ID || '18402399902';
 const GROUP_ID = process.env.GROUP_ID || 'group_mm13rn28'; // Grupo "Aprovado"
-const EMAIL_TO = process.env.EMAIL_TO || 'Douglas.gomes@consigaz.com.br';
-const EMAIL_FROM = process.env.EMAIL_FROM || 'onboarding@resend.dev'; // Domínio verificado no Resend
+
+// E-mails (suporte a múltiplos separados por vírgula)
+const EMAIL_TO = process.env.EMAIL_TO || 'douglas.gomes@consigaz.com.br';
+const EMAIL_FROM = process.env.EMAIL_FROM || 'onboarding@resend.dev';
+const EMAIL_BCC = process.env.EMAIL_BCC || '';
+
+// Função para parsear lista de e-mails (separados por vírgula ou ponto-e-vírgula)
+function parseEmails(emailStr) {
+  if (!emailStr) return [];
+  return emailStr.split(/[,;]/).map(e => e.trim()).filter(e => e.length > 0);
+}
 
 // IDs das colunas do quadro Monday
 const COLUMNS = {
@@ -259,6 +268,100 @@ async function updateEmailStatus(itemId) {
   }
 }
 
+/**
+ * Função central para enviar o e-mail consolidado
+ */
+async function sendConsolidatedEmail(isTest = false) {
+  console.log('Buscando itens aprovados...');
+  const items = await fetchApprovedItems();
+
+  if (items.length === 0) {
+    console.log('Nenhum item encontrado no grupo Aprovado.');
+    return { status: 'empty', message: 'Nenhum item encontrado no grupo Aprovado.' };
+  }
+
+  console.log(`Encontrados ${items.length} itens aprovados.`);
+
+  // Coletar todos os PDFs de todos os itens
+  const attachments = [];
+  for (const item of items) {
+    try {
+      const assets = await fetchItemAssets(item.id);
+      for (const asset of assets) {
+        if (asset.public_url && asset.name.toLowerCase().endsWith('.pdf')) {
+          console.log(`Baixando: ${asset.name}`);
+          const fileBuffer = await downloadFile(asset.public_url);
+          attachments.push({
+            filename: asset.name,
+            content: fileBuffer
+          });
+        }
+      }
+    } catch (err) {
+      console.error(`Erro ao buscar assets do item ${item.id}:`, err.message);
+    }
+  }
+
+  console.log(`Total de ${attachments.length} PDFs coletados.`);
+
+  // Gerar HTML do e-mail
+  const emailHtml = generateEmailHtml(items);
+
+  // Preparar destinatários
+  const toEmails = parseEmails(EMAIL_TO);
+  const bccEmails = parseEmails(EMAIL_BCC);
+
+  const subjectPrefix = isTest ? '[TESTE] ' : '';
+  
+  // Montar objeto de e-mail
+  const emailPayload = {
+    from: EMAIL_FROM,
+    to: toEmails,
+    subject: `${subjectPrefix}Notas Fiscais Aprovadas - ${new Date().toLocaleDateString('pt-BR')}`,
+    html: emailHtml,
+    attachments: attachments.map(att => ({
+      filename: att.filename,
+      content: att.content.toString('base64')
+    }))
+  };
+
+  // Adicionar BCC se houver
+  if (bccEmails.length > 0) {
+    emailPayload.bcc = bccEmails;
+  }
+
+  console.log(`Enviando e-mail para: ${toEmails.join(', ')}`);
+  if (bccEmails.length > 0) {
+    console.log(`BCC: ${bccEmails.join(', ')}`);
+  }
+
+  // Enviar e-mail consolidado via Resend
+  const { data, error } = await resend.emails.send(emailPayload);
+
+  if (error) {
+    console.error('Erro ao enviar e-mail:', error);
+    return { status: 'error', error };
+  }
+
+  console.log('E-mail enviado com sucesso! ID:', data?.id);
+
+  // Atualizar status "E-mail Enviado" para "Sim" em cada item
+  for (const item of items) {
+    await updateEmailStatus(item.id);
+  }
+
+  console.log('Status dos itens atualizados no Monday.');
+
+  return {
+    status: 'success',
+    emailId: data?.id,
+    itemsProcessed: items.length,
+    attachmentsCount: attachments.length,
+    sentTo: toEmails,
+    bcc: bccEmails
+  };
+}
+
 // ==================== ROTAS ====================
 
 // Rota de saúde (para verificar se o servidor está rodando)
@@ -266,6 +369,9 @@ app.get('/', (req, res) => {
   res.json({
     status: 'ok',
     service: 'Monday Email Consolidado',
+    emailTo: EMAIL_TO,
+    emailFrom: EMAIL_FROM,
+    emailBcc: EMAIL_BCC || '(não configurado)',
     timestamp: new Date().toISOString()
   });
 });
@@ -284,130 +390,33 @@ app.post('/webhook/monday', async (req, res) => {
   res.status(200).json({ status: 'processing' });
 
   try {
-    console.log('Buscando itens aprovados...');
-    const items = await fetchApprovedItems();
-
-    if (items.length === 0) {
-      console.log('Nenhum item encontrado no grupo Aprovado.');
-      return;
-    }
-
-    console.log(`Encontrados ${items.length} itens aprovados.`);
-
-    // Coletar todos os PDFs de todos os itens
-    const attachments = [];
-    for (const item of items) {
-      try {
-        const assets = await fetchItemAssets(item.id);
-        for (const asset of assets) {
-          if (asset.public_url && (asset.name.toLowerCase().endsWith('.pdf'))) {
-            console.log(`Baixando: ${asset.name}`);
-            const fileBuffer = await downloadFile(asset.public_url);
-            attachments.push({
-              filename: asset.name,
-              content: fileBuffer
-            });
-          }
-        }
-      } catch (err) {
-        console.error(`Erro ao buscar assets do item ${item.id}:`, err.message);
-      }
-    }
-
-    console.log(`Total de ${attachments.length} PDFs coletados.`);
-
-    // Gerar HTML do e-mail
-    const emailHtml = generateEmailHtml(items);
-
-    // Enviar e-mail consolidado via Resend
-    console.log('Enviando e-mail consolidado...');
-    const { data, error } = await resend.emails.send({
-      from: EMAIL_FROM,
-      to: [EMAIL_TO],
-      subject: `Notas Fiscais Aprovadas - ${new Date().toLocaleDateString('pt-BR')}`,
-      html: emailHtml,
-      attachments: attachments.map(att => ({
-        filename: att.filename,
-        content: att.content.toString('base64')
-      }))
-    });
-
-    if (error) {
-      console.error('Erro ao enviar e-mail:', error);
-      return;
-    }
-
-    console.log('E-mail enviado com sucesso! ID:', data?.id);
-
-    // Atualizar status "E-mail Enviado" para "Sim" em cada item
-    for (const item of items) {
-      await updateEmailStatus(item.id);
-    }
-
-    console.log('Status dos itens atualizados no Monday.');
-
+    const result = await sendConsolidatedEmail(false);
+    console.log('Resultado do webhook:', JSON.stringify(result));
   } catch (error) {
     console.error('Erro geral no processamento:', error.message);
   }
 });
 
-// Rota de teste manual (para testar sem o webhook do Monday)
+// Rota de teste manual GET (para testar pelo navegador)
+app.get('/test/send-email', async (req, res) => {
+  try {
+    console.log('Teste manual GET iniciado...');
+    const result = await sendConsolidatedEmail(true);
+    res.json(result);
+  } catch (error) {
+    console.error('Erro no teste GET:', error.message);
+    res.status(500).json({ status: 'error', message: error.message });
+  }
+});
+
+// Rota de teste manual POST (para testar sem o webhook do Monday)
 app.post('/test/send-email', async (req, res) => {
   try {
-    console.log('Teste manual iniciado...');
-    const items = await fetchApprovedItems();
-
-    if (items.length === 0) {
-      return res.status(200).json({ 
-        status: 'empty', 
-        message: 'Nenhum item encontrado no grupo Aprovado.' 
-      });
-    }
-
-    const attachments = [];
-    for (const item of items) {
-      try {
-        const assets = await fetchItemAssets(item.id);
-        for (const asset of assets) {
-          if (asset.public_url && asset.name.toLowerCase().endsWith('.pdf')) {
-            const fileBuffer = await downloadFile(asset.public_url);
-            attachments.push({
-              filename: asset.name,
-              content: fileBuffer
-            });
-          }
-        }
-      } catch (err) {
-        console.error(`Erro ao buscar assets do item ${item.id}:`, err.message);
-      }
-    }
-
-    const emailHtml = generateEmailHtml(items);
-
-    const { data, error } = await resend.emails.send({
-      from: EMAIL_FROM,
-      to: [EMAIL_TO],
-      subject: `[TESTE] Notas Fiscais Aprovadas - ${new Date().toLocaleDateString('pt-BR')}`,
-      html: emailHtml,
-      attachments: attachments.map(att => ({
-        filename: att.filename,
-        content: att.content.toString('base64')
-      }))
-    });
-
-    if (error) {
-      return res.status(500).json({ status: 'error', error });
-    }
-
-    res.json({
-      status: 'success',
-      emailId: data?.id,
-      itemsProcessed: items.length,
-      attachmentsCount: attachments.length
-    });
-
+    console.log('Teste manual POST iniciado...');
+    const result = await sendConsolidatedEmail(true);
+    res.json(result);
   } catch (error) {
-    console.error('Erro no teste:', error.message);
+    console.error('Erro no teste POST:', error.message);
     res.status(500).json({ status: 'error', message: error.message });
   }
 });
@@ -418,5 +427,7 @@ app.listen(PORT, '0.0.0.0', () => {
   console.log(`Servidor rodando na porta ${PORT}`);
   console.log(`Board ID: ${BOARD_ID}`);
   console.log(`Group ID: ${GROUP_ID}`);
-  console.log(`Email para: ${EMAIL_TO}`);
+  console.log(`Email TO: ${EMAIL_TO}`);
+  console.log(`Email FROM: ${EMAIL_FROM}`);
+  console.log(`Email BCC: ${EMAIL_BCC || '(não configurado)'}`);
 });
