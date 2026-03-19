@@ -1,0 +1,18 @@
+{
+  "name": "monday-email-consolidado",
+  "version": "1.0.0",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "node index.js"
+  },
+  "keywords": [],
+  "author": "Vale Vitória",
+  "license": "ISC",
+  "description": "Serviço para enviar e-mail consolidado com PDFs e tabela das notas aprovadas do Monday.com",
+  "dependencies": {
+    "axios": "^1.13.6",
+    "express": "^5.2.1",
+    "resend": "^6.9.4"
+  }
+}
